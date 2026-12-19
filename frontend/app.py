@@ -5,8 +5,15 @@ Adaptive Obsidian Architecture with real-time SSE streaming, foldable Code Graph
 and live LangGraph tool execution timeline rail.
 """
 import os
+import sys
 import streamlit as st
 from dotenv import load_dotenv
+
+# Ensure repo root is on sys.path so `services`, `core`, `api` packages import
+# regardless of whether Streamlit runs from frontend/ or the repo root.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 load_dotenv()
 

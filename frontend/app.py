@@ -203,7 +203,7 @@ def main():
     render_code_graph_view(st.session_state.graph_data)
 
     # Full-width Chat & Inline Reasoning/Tool Accordion Stage (100% Canvas Width)
-    render_chat_interface(api_base_url=api_client.base_url)
+    render_chat_interface(api_client=st.session_state.api_client, api_base_url=api_client.base_url)
 
 
 if __name__ == "__main__":

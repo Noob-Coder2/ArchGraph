@@ -33,29 +33,73 @@ def _render_trace_markdown(thinking_text: str, tools_log: List[Dict[str, Any]]) 
 
 
 def stream_inline_turn(
+    api_client,
     api_base_url: str,
     session_id: str,
     messages: List[Dict],
     model: str,
     api_key: str,
     provider: str,
-    is_first_call: bool = False
+    is_first_call: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     Consumes Server-Sent Events (`thinking`, `tool_start`, `tool_end`, `token`, `error`),
     updating an inline collapsible `st.status` accordion in real time while streaming the
     clean final Markdown answer below it.
     Returns (final_answer_markdown, trace_metadata_dict).
+    Works in both remote (HTTP to FastAPI) and local (in-process backend) mode.
     """
-    url = f"{api_base_url}/api/chat/stream"
-    payload = {
-        "session_id": session_id,
-        "messages": messages,
-        "model": model,
-        "api_key": api_key,
-        "provider": provider,
-        "is_first_call": is_first_call,
-    }
+
+    def _iter_frames():
+        """Yield parsed SSE frames from the local or remote backend."""
+        use_local = api_client is not None and api_client.mode == "local"
+        if use_local:
+            for line in api_client.stream_chat_reasoning(
+                session_id=session_id,
+                messages=messages,
+                model=model,
+                api_key=api_key,
+                provider=provider,
+                is_first_call=is_first_call,
+            ):
+                if not line or not line.startswith("data: "):
+                    continue
+                data_str = line[6:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    yield json.loads(data_str)
+                except Exception:
+                    continue
+            return
+
+        # Remote mode: stream from FastAPI backend over HTTP.
+        url = f"{api_base_url}/api/chat/stream"
+        payload = {
+            "session_id": session_id,
+            "messages": messages,
+            "model": model,
+            "api_key": api_key,
+            "provider": provider,
+            "is_first_call": is_first_call,
+        }
+        with requests.post(url, json=payload, stream=True, timeout=(10, 600)) as resp:
+            if resp.status_code == 410:
+                yield {"event": "session_expired"}
+                return
+            if resp.status_code != 200:
+                yield {"event": "http_error", "status": resp.status_code, "text": resp.text}
+                return
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data: "):
+                    continue
+                data_str = line[6:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    yield json.loads(data_str)
+                except Exception:
+                    continue
 
     thinking_chunks: List[str] = []
     tools_log: List[Dict[str, Any]] = []
@@ -70,8 +114,12 @@ def stream_inline_turn(
         trace_placeholder.markdown(_render_trace_markdown("".join(thinking_chunks), tools_log))
 
     try:
-        with requests.post(url, json=payload, stream=True, timeout=(10, 600)) as resp:
-            if resp.status_code == 410:
+        collapsed_once = False
+        for parsed in _iter_frames():
+            event_kind = parsed.get("event")
+
+            # Remote-only control frames
+            if event_kind == "session_expired":
                 st.session_state.session_expired = True
                 st.session_state.backend_session_id = None
                 err_msg = (
@@ -83,91 +131,76 @@ def stream_inline_turn(
                 answer_placeholder.markdown(err_msg)
                 return err_msg, {}
 
-            if resp.status_code != 200:
-                err_msg = f"⚠️ API Error ({resp.status_code}): {resp.text}"
+            if event_kind == "http_error":
+                err_msg = f"⚠️ API Error ({parsed['status']}): {parsed['text']}"
                 status_box.update(label="⚠️ API Error", state="error", expanded=False)
                 answer_placeholder.markdown(err_msg)
                 return err_msg, {}
 
-            collapsed_once = False
-            for line in resp.iter_lines(decode_unicode=True):
-                if not line or not line.startswith("data: "):
-                    continue
-                data_str = line[6:].strip()
-                if data_str == "[DONE]":
-                    break
+            # 1. Reasoning / Pre-Tool Thought Frame
+            if event_kind == "thinking":
+                thinking_chunks.append(parsed.get("text", ""))
+                _refresh_trace()
 
-                try:
-                    parsed = json.loads(data_str)
-                except Exception:
-                    continue
+            # 2. Tool Start Frame
+            elif event_kind == "tool_start":
+                tool_name = parsed.get("tool", "tool")
+                tool_desc = parsed.get("desc", "")
+                tools_log.append({
+                    "run_id": parsed.get("run_id", ""),
+                    "tool": tool_name,
+                    "desc": tool_desc,
+                    "latency": "running...",
+                    "lines": 0,
+                })
+                status_box.update(
+                    label=f"🔍 Running `{tool_name}` ({len(tools_log)} tool calls)...",
+                    state="running",
+                    expanded=True,
+                )
+                _refresh_trace()
 
-                event_kind = parsed.get("event")
+            # 3. Tool End Frame
+            elif event_kind == "tool_end":
+                run_id = parsed.get("run_id", "")
+                tool_name = parsed.get("tool", "")
+                matched = False
+                # 1. Strict run_id correlation (handles parallel calls to same tool)
+                if run_id:
+                    for item in tools_log:
+                        if item.get("run_id") == run_id:
+                            item["latency"] = parsed.get("latency", "done")
+                            item["lines"] = parsed.get("lines", 0)
+                            matched = True
+                            break
+                # 2. Fallback: match by tool_name + "running..." (single call path)
+                if not matched and not run_id:
+                    for item in reversed(tools_log):
+                        if item.get("tool") == tool_name and item.get("latency") == "running...":
+                            item["latency"] = parsed.get("latency", "done")
+                            item["lines"] = parsed.get("lines", 0)
+                            matched = True
+                            break
+                _refresh_trace()
 
-                # 1. Reasoning / Pre-Tool Thought Frame
-                if event_kind == "thinking":
-                    thinking_chunks.append(parsed.get("text", ""))
-                    _refresh_trace()
-
-                # 2. Tool Start Frame
-                elif event_kind == "tool_start":
-                    tool_name = parsed.get("tool", "tool")
-                    tool_desc = parsed.get("desc", "")
-                    tools_log.append({
-                        "run_id": parsed.get("run_id", ""),
-                        "tool": tool_name,
-                        "desc": tool_desc,
-                        "latency": "running...",
-                        "lines": 0,
-                    })
+            # 4. Final Answer Token Frame
+            elif "token" in parsed:
+                tok = parsed["token"]
+                answer_chunks.append(tok)
+                if not collapsed_once and len("".join(answer_chunks).strip()) > 40:
+                    collapsed_once = True
+                    elapsed = time.perf_counter() - t_start
                     status_box.update(
-                        label=f"🔍 Running `{tool_name}` ({len(tools_log)} tool calls)...",
+                        label=f"🧠 Audited codebase ({len(tools_log)} tool calls · {elapsed:.1f}s) — Generating response...",
                         state="running",
-                        expanded=True,
+                        expanded=False,
                     )
-                    _refresh_trace()
+                answer_placeholder.markdown("".join(answer_chunks) + "▌")
 
-                # 3. Tool End Frame
-                elif event_kind == "tool_end":
-                    run_id = parsed.get("run_id", "")
-                    tool_name = parsed.get("tool", "")
-                    matched = False
-                    # 1. Strict run_id correlation (handles parallel calls to same tool)
-                    if run_id:
-                        for item in tools_log:
-                            if item.get("run_id") == run_id:
-                                item["latency"] = parsed.get("latency", "done")
-                                item["lines"] = parsed.get("lines", 0)
-                                matched = True
-                                break
-                    # 2. Fallback: match by tool_name + "running..." (single call path)
-                    if not matched and not run_id:
-                        for item in reversed(tools_log):
-                            if item.get("tool") == tool_name and item.get("latency") == "running...":
-                                item["latency"] = parsed.get("latency", "done")
-                                item["lines"] = parsed.get("lines", 0)
-                                matched = True
-                                break
-                    _refresh_trace()
-
-                # 4. Final Answer Token Frame
-                elif "token" in parsed:
-                    tok = parsed["token"]
-                    answer_chunks.append(tok)
-                    if not collapsed_once and len("".join(answer_chunks).strip()) > 40:
-                        collapsed_once = True
-                        elapsed = time.perf_counter() - t_start
-                        status_box.update(
-                            label=f"🧠 Audited codebase ({len(tools_log)} tool calls · {elapsed:.1f}s) — Generating response...",
-                            state="running",
-                            expanded=False,
-                        )
-                    answer_placeholder.markdown("".join(answer_chunks) + "▌")
-
-                # 5. Error Frame
-                elif "error" in parsed:
-                    answer_chunks.append(f"\n\n⚠️ {parsed['error']}")
-                    answer_placeholder.markdown("".join(answer_chunks))
+            # 5. Error Frame
+            elif "error" in parsed:
+                answer_chunks.append(f"\n\n⚠️ {parsed['error']}")
+                answer_placeholder.markdown("".join(answer_chunks))
 
         total_elapsed = time.perf_counter() - t_start
         final_answer = "".join(answer_chunks).strip()
@@ -232,7 +265,7 @@ def export_chat_to_markdown(messages: List[Dict]) -> str:
     return "".join(lines)
 
 
-def render_chat_interface(api_base_url: str = "http://localhost:8000"):
+def render_chat_interface(api_client=None, api_base_url: str = "http://localhost:8000"):
     """Renders the full-width AI chat interface with inline reasoning & tool accordions."""
     if "chat_messages" not in st.session_state:
         st.session_state.chat_messages = []
@@ -341,6 +374,7 @@ def render_chat_interface(api_base_url: str = "http://localhost:8000"):
 
         with st.chat_message("assistant"):
             response_text, trace_meta = stream_inline_turn(
+                api_client=api_client,
                 api_base_url=api_base_url,
                 session_id=session_id,
                 messages=st.session_state.chat_messages,
